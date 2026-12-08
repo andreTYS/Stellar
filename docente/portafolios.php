@@ -215,6 +215,15 @@ require_once __DIR__ . '/../includes/header.php';
                        style="flex:1; font-size:12px; color:var(--text-primary);"
                        title="<?= sanitize($c['descripcion'] ?? '') ?>">
                   <?= sanitize($c['nombre']) ?>
+                  <?php if (!empty($c['competencia_codigo'])): ?>
+                  <!-- El código de la competencia va aquí para que el
+                       docente vea, mientras califica, a qué parte del
+                       registro auxiliar va a parar este puntaje. -->
+                  <span style="display:inline-block;margin-left:4px;padding:1px 5px;border-radius:4px;
+                               background:var(--bg-elevated);border:1px solid var(--bg-border);
+                               font-size:10px;color:var(--text-muted);cursor:help"
+                        title="<?= sanitize($c['competencia_nombre']) ?>"><?= sanitize($c['competencia_codigo']) ?></span>
+                  <?php endif; ?>
                 </label>
                 <select id="c<?= (int)$ent['id'] ?>_<?= (int)$c['id'] ?>"
                         name="criterio[<?= (int)$c['id'] ?>]"

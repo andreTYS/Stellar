@@ -86,18 +86,38 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $nombres  = $_POST['crit_nombre']  ?? [];
         $descs    = $_POST['crit_desc']    ?? [];
         $maximos  = $_POST['crit_max']     ?? [];
+        $comps    = $_POST['crit_comp']    ?? [];
+
+        // Las competencias que este módulo puede usar: las de su curso
+        // más las transversales. El id llega del formulario, así que se
+        // comprueba contra esta lista y no contra la tabla entera: sin
+        // esto, un POST a mano colgaría un módulo de Matemática de una
+        // competencia de Inglés y el registro auxiliar saldría torcido
+        // sin que nadie supiera por qué.
+        $permitidas = [];
+        foreach (getCompetenciasCNEB((int)$modulo['curso_id']) as $k) {
+            $permitidas[(int)$k['id']] = true;
+        }
 
         $upd = $pdo->prepare(
-            'UPDATE rubrica_criterios SET nombre=?, descripcion=?, puntos_max=?
+            'UPDATE rubrica_criterios SET nombre=?, descripcion=?, puntos_max=?, competencia_id=?
               WHERE id=? AND modulo_id=?'
         );
         foreach ($nombres as $cid => $nombre) {
             $nombre = trim((string)$nombre);
             if ($nombre === '') continue;   // vacío = no se toca
+
+            // 0 (o cualquier id que no esté permitido) deja el criterio
+            // sin competencia: sigue sumando puntos pero no entra en la
+            // conclusión descriptiva.
+            $comp = (int)($comps[$cid] ?? 0);
+            $comp = isset($permitidas[$comp]) ? $comp : null;
+
             $upd->execute([
                 mb_substr($nombre, 0, 120),
                 mb_substr(trim((string)($descs[$cid] ?? '')), 0, 255) ?: null,
                 max(1, min(10, (int)($maximos[$cid] ?? 3))),
+                $comp,
                 (int)$cid,
                 $moduloId,   // ata el criterio a ESTE módulo: sin esto se
                              // podría editar la rúbrica de otro por id.
@@ -124,6 +144,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 
 $criterios = getCriteriosByModulo($moduloId);
+
+// Competencias que puede elegir este módulo: las de su curso y las
+// transversales. Es la misma lista con la que se valida el POST.
+$competenciasModulo = getCompetenciasCNEB((int)$modulo['curso_id']);
 
 $pasos = $pdo->prepare('SELECT * FROM modulo_pasos WHERE modulo_id=? ORDER BY numero_paso');
 $pasos->execute([$moduloId]);
@@ -323,7 +347,8 @@ require_once __DIR__ . '/../includes/header.php';
     <h2 class="card-title">Rúbrica</h2>
     <p style="font-size:12px;color:var(--text-muted);margin-top:2px">
       Con lo que el docente califica el entregable. La suma se convierte
-      en las estrellas que ve el estudiante.
+      en las estrellas que ve el estudiante, y la competencia que elijas
+      aquí decide en qué fila del registro auxiliar cae ese puntaje.
     </p>
   </div>
 
@@ -333,7 +358,7 @@ require_once __DIR__ . '/../includes/header.php';
     <input type="hidden" name="action" value="save_rubrica">
 
     <?php $totalMax = 0; foreach ($criterios as $c): $totalMax += (int)$c['puntos_max']; ?>
-    <div style="display:grid;grid-template-columns:1fr 2fr 70px 40px;gap:10px;align-items:start;margin-bottom:10px">
+    <div style="display:grid;grid-template-columns:1fr 1.4fr 1fr 70px 40px;gap:10px;align-items:start;margin-bottom:10px">
       <div>
         <label class="sr-only" for="cn<?= (int)$c['id'] ?>">Nombre del criterio</label>
         <input id="cn<?= (int)$c['id'] ?>" class="form-control" type="text"
@@ -346,6 +371,20 @@ require_once __DIR__ . '/../includes/header.php';
                name="crit_desc[<?= (int)$c['id'] ?>]" maxlength="255"
                placeholder="Qué se espera para dar el puntaje completo"
                value="<?= htmlspecialchars($c['descripcion'] ?? '', ENT_QUOTES) ?>">
+      </div>
+      <div>
+        <label class="sr-only" for="ck<?= (int)$c['id'] ?>">Competencia del CNEB</label>
+        <select id="ck<?= (int)$c['id'] ?>" class="form-control"
+                name="crit_comp[<?= (int)$c['id'] ?>]">
+          <option value="0">— Sin competencia —</option>
+          <?php foreach ($competenciasModulo as $k): ?>
+          <option value="<?= (int)$k['id'] ?>"
+                  title="<?= htmlspecialchars($k['nombre'], ENT_QUOTES) ?>"
+                  <?= (int)$c['competencia_id'] === (int)$k['id'] ? 'selected' : '' ?>>
+            <?= htmlspecialchars($k['codigo'] . ' · ' . mb_strimwidth($k['nombre'], 0, 46, '…'), ENT_QUOTES) ?>
+          </option>
+          <?php endforeach; ?>
+        </select>
       </div>
       <div>
         <label class="sr-only" for="cm<?= (int)$c['id'] ?>">Puntos máximos</label>

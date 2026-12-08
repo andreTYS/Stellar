@@ -80,6 +80,73 @@ if ($aulaIds) {
 }
 
 
+// ── Conclusiones por competencia del CNEB ─────────────────────
+// Lo que el docente tiene que escribir en el registro auxiliar no es el
+// porcentaje de módulos: es una letra por competencia. Se calcula aquí,
+// de una sola consulta para todos los estudiantes de todas sus aulas.
+$idsEstudiantes = [];
+foreach ($aulas as $a) {
+    foreach ($progresoEst[$a['id']] ?? [] as $e) $idsEstudiantes[] = (int)$e['id'];
+}
+$conclusiones = conclusionesCNEB($idsEstudiantes);
+$evidencias   = evidenciasCalificadas($idsEstudiantes);
+
+// Solo se muestran las competencias que alguien trabajó. El catálogo
+// tiene 17 y sacarlas todas deja una tabla con quince columnas vacías
+// que no dice nada.
+$competencias = [];
+foreach (getCompetenciasCNEB() as $k) {
+    foreach ($conclusiones as $porComp) {
+        if (isset($porComp[(int)$k['id']])) { $competencias[] = $k; break; }
+    }
+}
+
+// ── Exportación: registro auxiliar ────────────────────────────
+// Es la libreta del docente, no un archivo de importación del SIAGIE:
+// sale en el orden y con la escala del registro para que copiarlo sea
+// leer y transcribir, no traducir.
+if (($_GET['export'] ?? '') === 'registro') {
+    header('Content-Type: text/csv; charset=utf-8');
+    header('Content-Disposition: attachment; filename="registro_auxiliar_' . date('Y-m-d') . '.csv"');
+
+    $out = fopen('php://output', 'w');
+    fwrite($out, "\xEF\xBB\xBF");
+
+    $cabecera = ['Aula', 'Estudiante'];
+    foreach ($competencias as $k) {
+        $cabecera[] = $k['codigo'] . ' - ' . $k['nombre'];
+    }
+    $cabecera[] = 'Evidencias calificadas';
+    fputcsv($out, $cabecera);
+
+    foreach ($aulas as $aula) {
+        foreach ($progresoEst[$aula['id']] ?? [] as $e) {
+            $porComp = $conclusiones[(int)$e['id']] ?? [];
+            $fila = [aulaLabel($aula), $e['apellido'] . ', ' . $e['nombre']];
+            foreach ($competencias as $k) {
+                $c = $porComp[(int)$k['id']] ?? null;
+                // Celda vacía, nunca un C: sin evidencias no hay nota
+                // que poner, y un C inventado se arrastra hasta la
+                // libreta.
+                $fila[] = $c ? $c['nivel'] : '';
+            }
+            // Entregables distintos, no la suma por competencia: un
+            // mismo trabajo alimenta varias competencias y sumarlas
+            // decía que había entregado el doble.
+            $fila[] = $evidencias[(int)$e['id']] ?? 0;
+            fputcsv($out, $fila);
+        }
+    }
+
+    // Leyenda al pie: el docente imprime esto y lo lleva a la reunión.
+    fputcsv($out, []);
+    fputcsv($out, ['Escala', 'AD = Logro destacado', 'A = Logro esperado', 'B = En proceso', 'C = En inicio']);
+    fputcsv($out, ['Vacío', 'Sin evidencias calificadas: no equivale a C']);
+
+    fclose($out);
+    exit;
+}
+
 // ── Exportación CSV ───────────────────────────────────────────
 // El admin y el admin_colegio ya exportaban; el docente, que es quien
 // pasa las notas a la libreta y al SIAGIE, no tenía por dónde sacarlas.
@@ -120,6 +187,12 @@ require_once __DIR__ . '/../includes/header.php';
     <h1 class="page-title">Reportes del aula</h1>
     <p class="page-subtitle">Progreso de mis estudiantes por curso y módulo</p>
   </div>
+  <?php if ($competencias): ?>
+  <a href="?export=registro" class="btn btn-primary" style="margin-right:8px">
+    <i data-lucide="clipboard-list" style="width:15px;height:15px"></i>
+    Registro auxiliar
+  </a>
+  <?php endif; ?>
   <a href="?export=csv" class="btn btn-secondary" style="margin-right:8px">
     <i data-lucide="download" style="width:15px;height:15px"></i>
     CSV
@@ -160,6 +233,97 @@ require_once __DIR__ . '/../includes/header.php';
   <div class="empty-icon"><i data-lucide="layers" style="width:40px;height:40px;opacity:.4"></i></div>
   <h3>Sin aulas asignadas</h3>
   <p>Contacta al administrador para que te asigne aulas.</p>
+</div>
+<?php endif; ?>
+
+<?php if ($competencias): ?>
+<!-- ── Registro auxiliar ──────────────────────────────────────
+     Va antes que los gráficos de progreso a propósito: es lo que el
+     docente necesita cuando se sienta a llenar la libreta, y antes
+     tenía que deducirlo del porcentaje a ojo. -->
+<div class="card mb-20">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">Registro auxiliar</h2>
+      <p class="card-subtitle">
+        Conclusión por competencia del CNEB, a partir de lo que ya calificaste en las rúbricas
+      </p>
+    </div>
+  </div>
+
+  <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px">
+    <?php foreach (['AD','A','B','C'] as $n): ?>
+    <span style="display:inline-flex;align-items:center;gap:6px;font-size:11px;color:var(--text-secondary)">
+      <span style="display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;
+                   border-radius:6px;font-weight:700;font-size:11px;
+                   background:<?= nivelCNEBColor($n) ?>22;color:<?= nivelCNEBColor($n) ?>;
+                   border:1px solid <?= nivelCNEBColor($n) ?>44"><?= $n ?></span>
+      <?= nivelCNEBEtiqueta($n) ?>
+    </span>
+    <?php endforeach; ?>
+    <span style="font-size:11px;color:var(--text-muted)">· Celda vacía = sin evidencias calificadas (no es C)</span>
+  </div>
+
+  <!-- La tabla puede tener más columnas que ancho de pantalla: el
+       scroll va en este contenedor y no en la página entera. -->
+  <div style="overflow-x:auto">
+    <table class="data-table" style="width:100%;border-collapse:collapse;font-size:13px">
+      <thead>
+        <tr>
+          <th style="text-align:left;padding:8px;white-space:nowrap">Estudiante</th>
+          <?php foreach ($competencias as $k): ?>
+          <!-- El nombre va escrito y no solo en un title: esta tabla se
+               imprime, y en papel «C3» a secas no le dice nada a nadie. -->
+          <th style="padding:8px;text-align:center;vertical-align:bottom;
+                     min-width:120px;max-width:170px;font-weight:600">
+            <div style="font-size:13px;color:var(--text-primary)"><?= sanitize($k['codigo']) ?></div>
+            <div style="font-size:10px;font-weight:400;line-height:1.3;margin-top:3px;
+                        color:var(--text-muted);white-space:normal">
+              <?= sanitize($k['nombre']) ?>
+            </div>
+          </th>
+          <?php endforeach; ?>
+        </tr>
+      </thead>
+      <tbody>
+        <?php foreach ($aulas as $aula): ?>
+          <tr>
+            <td colspan="<?= count($competencias) + 1 ?>"
+                style="padding:10px 8px 4px;font-size:11px;text-transform:uppercase;
+                       letter-spacing:.06em;color:var(--text-muted)">
+              <?= sanitize(aulaLabel($aula)) ?>
+            </td>
+          </tr>
+          <?php foreach ($progresoEst[$aula['id']] ?? [] as $e):
+            $porComp = $conclusiones[(int)$e['id']] ?? []; ?>
+          <tr>
+            <td style="padding:8px;white-space:nowrap">
+              <a href="portafolios.php?estudiante_id=<?= (int)$e['id'] ?>"
+                 style="color:var(--text-primary);text-decoration:none">
+                <?= sanitize($e['apellido'] . ', ' . $e['nombre']) ?>
+              </a>
+            </td>
+            <?php foreach ($competencias as $k):
+              $c     = $porComp[(int)$k['id']] ?? null;
+              $nivel = $c ? $c['nivel'] : ''; ?>
+            <td style="padding:6px 8px;text-align:center">
+              <?php if ($nivel): ?>
+              <span style="display:inline-flex;align-items:center;justify-content:center;
+                           width:26px;height:24px;border-radius:6px;font-weight:700;font-size:12px;
+                           background:<?= nivelCNEBColor($nivel) ?>22;color:<?= nivelCNEBColor($nivel) ?>;
+                           border:1px solid <?= nivelCNEBColor($nivel) ?>44;cursor:help"
+                    title="<?= nivelCNEBEtiqueta($nivel) ?> · <?= (int)$c['puntos'] ?>/<?= (int)$c['maximo'] ?> puntos en <?= (int)$c['evidencias'] ?> evidencia(s)"><?= $nivel ?></span>
+              <?php else: ?>
+              <span style="color:var(--text-muted)">·</span>
+              <?php endif; ?>
+            </td>
+            <?php endforeach; ?>
+          </tr>
+          <?php endforeach; ?>
+        <?php endforeach; ?>
+      </tbody>
+    </table>
+  </div>
 </div>
 <?php endif; ?>
 

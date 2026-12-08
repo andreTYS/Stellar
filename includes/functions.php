@@ -834,9 +834,17 @@ function iconoCurso(?string $slug, int $px = 16): string
  */
 function getCriteriosByModulo(int $moduloId): array
 {
+    // Se trae la competencia del CNEB a la que apunta cada criterio: sin
+    // ella el docente califica a ciegas y luego no sabe de dónde salió
+    // la letra del registro auxiliar. LEFT JOIN porque un criterio puede
+    // no corresponder a ninguna competencia y aun así contar al puntaje.
     $stmt = getDB()->prepare(
-        'SELECT id, orden, nombre, descripcion, puntos_max
-           FROM rubrica_criterios WHERE modulo_id = ? ORDER BY orden'
+        'SELECT rc.id, rc.orden, rc.nombre, rc.descripcion, rc.puntos_max,
+                rc.competencia_id, k.codigo AS competencia_codigo,
+                k.nombre AS competencia_nombre
+           FROM rubrica_criterios rc
+           LEFT JOIN cneb_competencias k ON k.id = rc.competencia_id
+          WHERE rc.modulo_id = ? ORDER BY rc.orden'
     );
     $stmt->execute([$moduloId]);
     return $stmt->fetchAll();
@@ -869,6 +877,174 @@ function rubricaEstrellas(int $suma, int $maximo): int
 {
     if ($maximo <= 0 || $suma <= 0) return 0;
     return min(5, (int)ceil($suma / $maximo * 5));
+}
+
+// ── Competencias del CNEB y nivel de logro ───────────────────
+//
+// El registro auxiliar y el SIAGIE no reciben porcentajes: reciben una
+// letra por competencia. Esto traduce lo que ya califica la rúbrica a
+// esa escala, para que el docente no tenga que hacerlo a mano.
+
+/**
+ * Nivel de logro del CNEB a partir de los puntos de la rúbrica.
+ *
+ * Se usa la equivalencia que los colegios ya aplican sobre la escala
+ * vigesimal: C hasta 10, B de 11 a 13, A de 14 a 17, AD de 18 a 20.
+ * Llevado a proporción: 11/20 = 55 %, 14/20 = 70 %, 18/20 = 90 %.
+ *
+ * La comparación es entera a propósito ($puntos * 100 contra
+ * $maximo * umbral) en vez de calcular el porcentaje y redondearlo.
+ * Con floats, 9/10 da 89.99999 y un trabajo de 18 sobre 20 caía en A
+ * en vez de AD sin que nadie entendiera por qué.
+ *
+ * Devuelve '' cuando no hay nada calificado: eso NO es un C. Un
+ * estudiante sin evidencias no está «en inicio», está sin evaluar, y
+ * ponerle C en el registro sería inventar una nota.
+ */
+function nivelCNEB(int $puntos, int $maximo): string
+{
+    if ($maximo <= 0) return '';
+    if ($puntos * 100 >= $maximo * 90) return 'AD';
+    if ($puntos * 100 >= $maximo * 70) return 'A';
+    if ($puntos * 100 >= $maximo * 55) return 'B';
+    return 'C';
+}
+
+/**
+ * El significado oficial de cada letra, para que la pantalla no
+ * obligue a nadie a acordarse de memoria.
+ */
+function nivelCNEBEtiqueta(string $nivel): string
+{
+    return match ($nivel) {
+        'AD' => 'Logro destacado',
+        'A'  => 'Logro esperado',
+        'B'  => 'En proceso',
+        'C'  => 'En inicio',
+        default => 'Sin evaluar',
+    };
+}
+
+/**
+ * Color de cada nivel. Verde a rojo, con el mismo criterio que el resto
+ * de la plataforma.
+ */
+function nivelCNEBColor(string $nivel): string
+{
+    return match ($nivel) {
+        'AD' => '#3ecf8e',
+        'A'  => '#4a9eff',
+        'B'  => '#f5c842',
+        'C'  => '#ff6b6b',
+        default => '#8b9aa8',
+    };
+}
+
+/**
+ * Catálogo de competencias. Con $cursoId devuelve las del curso más las
+ * transversales, que se trabajan desde cualquier área.
+ */
+function getCompetenciasCNEB(?int $cursoId = null): array
+{
+    $sql = 'SELECT id, codigo, nombre, area, curso_id, orden
+              FROM cneb_competencias WHERE activo = 1';
+    $args = [];
+    if ($cursoId !== null) {
+        $sql .= ' AND (curso_id = ? OR curso_id IS NULL)';
+        $args[] = $cursoId;
+    }
+    $sql .= ' ORDER BY curso_id IS NULL, area, orden';
+
+    $stmt = getDB()->prepare($sql);
+    $stmt->execute($args);
+    return $stmt->fetchAll();
+}
+
+/**
+ * Conclusión descriptiva por competencia para un grupo de estudiantes.
+ *
+ * Suma todas las evidencias calificadas de cada competencia — da igual
+ * de qué módulo o de qué curso vengan — y saca una sola letra. Así es
+ * como pide el CNEB que se concluya: por competencia a lo largo del
+ * periodo, no entregable por entregable.
+ *
+ * Se resuelve en una sola consulta para todo el aula porque hacerlo por
+ * estudiante convertía el reporte en 30 consultas.
+ *
+ * Devuelve [estudiante_id => [competencia_id => [...]]]. Un estudiante
+ * sin evidencias no aparece, y una competencia que nadie trabajó
+ * tampoco: la pantalla decide qué hacer con los huecos.
+ */
+function conclusionesCNEB(array $estudianteIds): array
+{
+    $ids = array_values(array_unique(array_filter(array_map('intval', $estudianteIds))));
+    if (!$ids) return [];
+
+    // Los ids ya pasaron por intval, así que se pueden interpolar; se
+    // usan marcadores igual para no dejar el patrón a mano suelto en el
+    // código, que es como se cuela una inyección la próxima vez.
+    $marcas = implode(',', array_fill(0, count($ids), '?'));
+
+    $stmt = getDB()->prepare(
+        "SELECT e.estudiante_id,
+                k.id AS competencia_id, k.codigo, k.nombre, k.area,
+                SUM(ec.puntos)      AS puntos,
+                SUM(rc.puntos_max)  AS maximo,
+                COUNT(DISTINCT ec.entregable_id) AS evidencias
+           FROM entregable_criterios ec
+           JOIN rubrica_criterios rc  ON rc.id = ec.criterio_id
+           JOIN cneb_competencias k   ON k.id  = rc.competencia_id AND k.activo = 1
+           JOIN entregables e         ON e.id  = ec.entregable_id
+          WHERE e.estudiante_id IN ($marcas)
+          GROUP BY e.estudiante_id, k.id
+          ORDER BY k.curso_id IS NULL, k.area, k.orden"
+    );
+    $stmt->execute($ids);
+
+    $out = [];
+    foreach ($stmt->fetchAll() as $r) {
+        $puntos = (int)$r['puntos'];
+        $maximo = (int)$r['maximo'];
+        $out[(int)$r['estudiante_id']][(int)$r['competencia_id']] = [
+            'codigo'     => $r['codigo'],
+            'nombre'     => $r['nombre'],
+            'area'       => $r['area'],
+            'puntos'     => $puntos,
+            'maximo'     => $maximo,
+            'evidencias' => (int)$r['evidencias'],
+            'nivel'      => nivelCNEB($puntos, $maximo),
+        ];
+    }
+    return $out;
+}
+
+/**
+ * Cuántos entregables distintos tiene calificados cada estudiante.
+ *
+ * No se puede sacar sumando el campo «evidencias» de conclusionesCNEB:
+ * un mismo entregable alimenta varias competencias a la vez (el
+ * criterio 4 va siempre a la transversal), así que esa suma cuenta el
+ * mismo trabajo dos o tres veces. En el registro auxiliar eso se leía
+ * como que un estudiante con un solo trabajo entregó dos.
+ */
+function evidenciasCalificadas(array $estudianteIds): array
+{
+    $ids = array_values(array_unique(array_filter(array_map('intval', $estudianteIds))));
+    if (!$ids) return [];
+
+    $marcas = implode(',', array_fill(0, count($ids), '?'));
+    $stmt = getDB()->prepare(
+        "SELECT e.estudiante_id, COUNT(DISTINCT ec.entregable_id) AS evidencias
+           FROM entregable_criterios ec
+           JOIN entregables e ON e.id = ec.entregable_id
+          WHERE e.estudiante_id IN ($marcas)
+          GROUP BY e.estudiante_id"
+    );
+    $stmt->execute($ids);
+
+    $out = [];
+    foreach ($stmt->fetchAll() as $r) $out[(int)$r['estudiante_id']] = (int)$r['evidencias'];
+    return $out;
 }
 
 // ── Formato ──────────────────────────────────────────────────

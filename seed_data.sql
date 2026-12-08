@@ -334,6 +334,45 @@ INSERT IGNORE INTO entregables (id, estudiante_id, modulo_id, formato, archivo_u
  'El cuento ilustrado es muy original. Integra bien los conceptos de programación.',
  3, '2026-08-03 10:15:00');
 
+-- ── Rúbrica aplicada a los entregables demo ──────────────────
+-- Sin esto el registro auxiliar sale en blanco en una instalación
+-- recién hecha: hay entregables con estrellas, pero nadie repartió los
+-- puntos por criterio, y la conclusión por competencia se calcula
+-- justamente de esos puntos.
+--
+-- Los criterios se buscan por módulo y no por id: la migración 012 los
+-- crea con INSERT ... SELECT y sus ids cambian de una instalación a
+-- otra. Requiere las migraciones 011 (rúbricas) y 019 (competencias).
+INSERT IGNORE INTO entregable_criterios (entregable_id, criterio_id, puntos)
+SELECT e.id, rc.id,
+       LEAST(rc.puntos_max, CASE e.id
+         -- Se busca un abanico que enseñe los cuatro niveles, no una
+         -- clase entera de sobresalientes: un demo donde todos sacan AD
+         -- no convence a ningún director.
+         WHEN 1 THEN IF(rc.orden = 4, 2, 3)                      -- 11/12  AD
+         WHEN 2 THEN IF(rc.orden = 1, 3, 2)                      --  9/12  A
+         WHEN 3 THEN 2                                           --  8/12  B
+         WHEN 4 THEN IF(rc.orden = 2, 1, 2)                      --  7/12  B
+         WHEN 5 THEN CASE rc.orden WHEN 4 THEN 1 WHEN 3 THEN 2 ELSE 3 END
+         ELSE 2 END)                                             --  9/12  A
+  FROM entregables e
+  JOIN rubrica_criterios rc ON rc.modulo_id = e.modulo_id
+ WHERE e.id BETWEEN 1 AND 5;
+
+-- Las estrellas se recalculan de la rúbrica con la misma fórmula que
+-- usa rubricaEstrellas() en PHP (techo sobre 5). Si se dejaran las que
+-- venían escritas a mano, el estudiante vería tres estrellas junto a
+-- una rúbrica que dice otra cosa.
+UPDATE entregables e
+  JOIN (SELECT ec.entregable_id,
+               SUM(ec.puntos)     AS suma,
+               SUM(rc.puntos_max) AS maximo
+          FROM entregable_criterios ec
+          JOIN rubrica_criterios rc ON rc.id = ec.criterio_id
+         GROUP BY ec.entregable_id) t ON t.entregable_id = e.id
+   SET e.calificacion = LEAST(5, CEIL(t.suma / t.maximo * 5))
+ WHERE t.maximo > 0;
+
 -- ── Apoderado de demostración ────────────────────────────────
 -- Requiere la migración 005, que añade 'apoderado' al ENUM de rol y
 -- crea apoderado_estudiante. Por eso local.sh aplica las migraciones
